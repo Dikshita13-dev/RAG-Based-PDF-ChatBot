@@ -10,7 +10,6 @@ from sentence_transformers import SentenceTransformer
 APP_NAME = "DocuChat"
 MODEL = "openai/gpt-oss-20b"
 MAX_PDF_MB = 10
-MAX_QUESTIONS_PER_SESSION = 30
 
 st.set_page_config(page_title=f"{APP_NAME} · RAG PDF Chatbot", page_icon="📄", layout="wide")
 
@@ -195,8 +194,6 @@ def new_chat():
     st.session_state.history = []
     st.session_state.pdf_name = None
     st.session_state.questions = 0
-    st.session_state.uploader_key += 1  # resets the file uploader
-
 
 def main():
     api_key = get_api_key()
@@ -208,7 +205,7 @@ def main():
     embed_model = load_embedding_model()
 
     defaults = {"chunks": None, "index": None, "history": [], "pdf_name": None,
-                "questions": 0, "uploader_key": 0, "pending": None}
+                 "uploader_key": 0, "pending": None}
     for key, value in defaults.items():
         st.session_state.setdefault(key, value)
 
@@ -243,7 +240,6 @@ def main():
                         st.session_state.chunks = chunks
                         st.session_state.pdf_name = uploaded_file.name
                         st.session_state.history = []
-                        st.session_state.questions = 0
 
         if st.session_state.pdf_name:
             st.markdown(
@@ -252,12 +248,9 @@ def main():
                 unsafe_allow_html=True,
             )
             st.markdown('<div class="side-label">Session</div>', unsafe_allow_html=True)
-            st.caption(f"Questions used: {st.session_state.questions} / {MAX_QUESTIONS_PER_SESSION}")
             if st.button("Clear chat history", key="clear"):
-                st.session_state.history = []
-                st.session_state.questions = 0
-                st.rerun()
-
+               st.session_state.history = []
+               st.rerun()
         st.markdown(
             '<div class="info-card"><b>How it works</b>'
             "<p>Your PDF is split into chunks, embedded with MiniLM, searched with FAISS, "
@@ -319,10 +312,6 @@ def main():
     if not user_query:
         return
 
-    if st.session_state.questions >= MAX_QUESTIONS_PER_SESSION:
-        st.warning("Question limit reached for this session. Click 'Clear chat history' to continue.")
-        return
-
     st.session_state.history.append({"role": "user", "content": user_query})
     with st.chat_message("user"):
         st.markdown(user_query)
@@ -339,7 +328,6 @@ def main():
             st.markdown(answer)
 
     st.session_state.history.append({"role": "assistant", "content": answer})
-    st.session_state.questions += 1
     st.rerun()
 
 
