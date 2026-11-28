@@ -279,7 +279,7 @@ def main():
                 with st.spinner("Reading and indexing PDF..."):
                     try:
                         text, tables = extract_text_from_pdf(uploaded_file.get_value())
-                    except Exception:
+                    except Exception as e:
                         st.error("Could not open this PDF. Is it corrupted or password-protected?")
                     else:
                       chunks = chunk_text(text, tables)
