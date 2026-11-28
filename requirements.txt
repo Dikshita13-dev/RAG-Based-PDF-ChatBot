@@ -6,3 +6,4 @@ torch
 faiss-cpu
 groq
 numpy
+langchain-text-splitters
