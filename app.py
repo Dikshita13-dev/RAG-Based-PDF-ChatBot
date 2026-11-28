@@ -6,7 +6,7 @@ import fitz  # PyMuPDF
 import streamlit as st
 from groq import Groq
 from sentence_transformers import SentenceTransformer
-from sentence_transformers import RecursiveCharacterTextSplitter
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 APP_NAME = "DocuChat"
 MODEL = "openai/gpt-oss-20b"
 MAX_PDF_MB = 10
@@ -124,69 +124,72 @@ def load_embedding_model():
     return SentenceTransformer("all-MiniLM-L6-v2")
 
 def table_to_json(table):
-  """Turn a PyMuPDF table into a list of {column : value} dictionaries."""
-  keys = []
-  for i, name in enumerate(table.header.names, start = 1):
-    key = " ".join((name or "").split()) or f"Column {i}"
-    if key in keys:
-      key = f"{key} ({i})"
-    keys.append(key)
-  rows = table.extract()
-  if not table.header.external:
-    rows = rows[1:] # the first row is the header itself
+    """Turn a PyMuPDF table into a list of {column: value} dictionaries."""
+    keys = []
+    for i, name in enumerate(table.header.names, start=1):
+        key = " ".join((name or "").split()) or f"Column {i}"
+        if key in keys:
+            key = f"{key} ({i})"
+        keys.append(key)
 
-  records = []
-  for row in rows:
-    values = [" ".join((cell or "").split()) for cell in row]
-    if any(values):
-      records.append(dict(zip(keys, values)))
-  return records
+    rows = table.extract()
+    if not table.header.external:
+        rows = rows[1:]  # the first row is the header itself
+
+    records = []
+    for row in rows:
+        values = [" ".join((cell or "").split()) for cell in row]
+        if any(values):
+            records.append(dict(zip(keys, values)))
+    return records
+
 
 def extract_text_from_pdf(file_bytes: bytes):
-  """Return (page_text, tables) where tables is list of (page_numbers, rows)."""
-  text_parts, tables = [], []
-  with fitz.open(stream = file_bytes, filetype = "pdf") as doc:
-    for page_no, page in enumerate(doc, start = 1):
-      tables_areas = []
-      for table in page.find_tables().tables:
-        if table.row_count < 2 or table.col_count < 2:
-          continue # probably not a real table.
-        tables.append((page_no, table_to_json(table)))
-        tables_areas.append(fitz.Rect(table.bbox))
+    """Return (page_text, tables), where tables is a list of (page_number, rows)."""
+    text_parts, tables = [], []
+    with fitz.open(stream=file_bytes, filetype="pdf") as doc:
+        for page_no, page in enumerate(doc, start=1):
+            table_areas = []
+            for table in page.find_tables().tables:
+                if table.row_count < 2 or table.col_count < 2:
+                    continue  # probably not a real table
+                tables.append((page_no, table_to_json(table)))
+                table_areas.append(fitz.Rect(table.bbox))
 
-      for x0, y0, x1, y1, block, _, block_type in page.get_text("blocks"):
-        center = fitz.Point((x0 + x1) / 2, (y0 + y1) /2)
-        if block_type != 0 or any(center in area for area in table_areas):
-          continue # skip images and text already captured in a table 
-        text_parts.append(" ".join(block.split()))
-  return "\n\n".join(p for p in text_parts if p), tables 
+            for x0, y0, x1, y1, block, _, block_type in page.get_text("blocks"):
+                center = fitz.Point((x0 + x1) / 2, (y0 + y1) / 2)
+                if block_type != 0 or any(center in area for area in table_areas):
+                    continue  # skip images and text already captured in a table
+                text_parts.append(" ".join(block.split()))
+    return "\n\n".join(p for p in text_parts if p), tables
 
-def split_tables(page_no, records, max_size):
-  """Group whole rows (one JSON object per line) into chunks."""
-  title = f"Table on page {page_no} (JSON rows):"
-  chunks, rows = [], []
-  for record in record:
-    row = json.dump(record, ensure_ascii = False)
-    if rows and len("\n".join([title, *rows, row])) > max_size:
-      chunks.append("\n".join([title, *rows]))
-      rows = []
-      rows.append(row)
+
+def split_table(page_no, records, max_size):
+    """Group whole rows (one JSON object per line) into chunks."""
+    title = f"Table on page {page_no} (JSON rows):"
+    chunks, rows = [], []
+    for record in records:
+        row = json.dumps(record, ensure_ascii=False)
+        if rows and len("\n".join([title, *rows, row])) > max_size:
+            chunks.append("\n".join([title, *rows]))
+            rows = []
+        rows.append(row)
     if rows:
-      chunks.append("\n".join([title, *rows]))
-    return chunks 
+        chunks.append("\n".join([title, *rows]))
+    return chunks
 
-def chunk_text(text, tables= (), chunk_size=800, overlap=150, text_chunk_size = 600):
+
+def chunk_text(text, tables=(), chunk_size=800, overlap=150, table_chunk_size=600):
     splitter = RecursiveCharacterTextSplitter(
-      chunk_size = chunk_size, 
-      chunk_overlap = overlap, 
-      separators = ["\n\n", ". ", " ", ""],
-      keep_separator = "end",
+        chunk_size=chunk_size,
+        chunk_overlap=overlap,
+        separators=["\n\n", ". ", " ", ""],
+        keep_separator="end",
     )
     chunks = splitter.split_text(text)
     for page_no, records in tables:
-      chunks.extend(split_table(page_no, records, table_chunk_size))
-    return chunks
-  
+        chunks.extend(split_table(page_no, records, table_chunk_size))
+    return chunks  
 def build_faiss_index(embed_model, chunks):
     embeddings = embed_model.encode(chunks, show_progress_bar=False, convert_to_numpy=True)
     index = faiss.IndexFlatL2(embeddings.shape[1])
@@ -275,13 +278,13 @@ def main():
             else:
                 with st.spinner("Reading and indexing PDF..."):
                     try:
-                        text, tables = extract_text_from_pdf(uploaded_file.get_valuee())
+                        text, tables = extract_text_from_pdf(uploaded_file.get_value())
                     except Exception:
                         st.error("Could not open this PDF. Is it corrupted or password-protected?")
                     else:
                       chunks = chunk_text(text, tables)
                       if not chunks:
-                        st.error("No text found (the PDF may be scanned/image_based).")
+                        st.error("No text found (the PDF may be scanned/image-based).")
                       else:
                         st.session_state.index = build_faiss_index(embed_model, chunks)
                         st.session_state.chunks = chunks 
@@ -378,4 +381,5 @@ def main():
     st.rerun()
 
 
-main()
+if __name__ == "__main__":
+  main()
