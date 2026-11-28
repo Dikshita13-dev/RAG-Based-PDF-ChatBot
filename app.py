@@ -1,12 +1,12 @@
 import os
 import re
-
+import json
 import faiss
 import fitz  # PyMuPDF
 import streamlit as st
 from groq import Groq
 from sentence_transformers import SentenceTransformer
-
+from sentence_transformers import RecursiveCharacterTextSplitter
 APP_NAME = "DocuChat"
 MODEL = "openai/gpt-oss-20b"
 MAX_PDF_MB = 10
@@ -123,24 +123,70 @@ def get_api_key() -> str:
 def load_embedding_model():
     return SentenceTransformer("all-MiniLM-L6-v2")
 
+def table_to_json(table):
+  """Turn a PyMuPDF table into a list of {column : value} dictionaries."""
+  keys = []
+  for i, name in enumerate(table.header.names, start = 1):
+    key = " ".join((name or "").split()) or f"Column {i}"
+    if key in keys:
+      key = f"{key} ({i})"
+    keys.append(key)
+  rows = table.extract()
+  if not table.header.external:
+    rows = rows[1:] # the first row is the header itself
 
-def extract_text_from_pdf(file_bytes: bytes) -> str:
-    doc = fitz.open(stream=file_bytes, filetype="pdf")
-    text = "".join(page.get_text() for page in doc)
-    doc.close()
-    return text
+  records = []
+  for row in rows:
+    values = [" ".join((cell or "").split()) for cell in row]
+    if any(values):
+      records.append(dict(zip(keys, values)))
+  return records
 
+def extract_text_from_pdf(file_bytes: bytes):
+  """Return (page_text, tables) where tables is list of (page_numbers, rows)."""
+  text_parts, tables = [], []
+  with fitz.open(stream = file_bytes, filetype = "pdf") as doc:
+    for page_no, page in enumerate(doc, start = 1):
+      tables_areas = []
+      for table in page.find_tables().tables:
+        if table.row_count < 2 or table.col_count < 2:
+          continue # probably not a real table.
+        tables.append((page_no, table_to_json(table)))
+        tables_areas.append(fitz.Rect(table.bbox))
 
-def chunk_text(text, chunk_size=800, overlap=150):
-    text = re.sub(r"\s+", " ", text).strip()
-    chunks = []
-    start = 0
-    while start < len(text):
-        chunks.append(text[start:start + chunk_size])
-        start += chunk_size - overlap
-    return [c for c in chunks if c.strip()]
+      for x0, y0, x1, y1, block, _, block_type in page.get_text("blocks"):
+        center = fitz.Point((x0 + x1) / 2, (y0 + y1) /2)
+        if block_type != 0 or any(center in area for area in table_areas):
+          continue # skip images and text already captured in a table 
+        text_parts.append(" ".join(block.split()))
+  return "\n\n".join(p for p in text_parts if p), tables 
 
+def split_tables(page_no, records, max_size):
+  """Group whole rows (one JSON object per line) into chunks."""
+  title = f"Table on page {page_no} (JSON rows):"
+  chunks, rows = [], []
+  for record in record:
+    row = json.dump(record, ensure_ascii = False)
+    if rows and len("\n".join([title, *rows, row])) > max_size:
+      chunks.append("\n".join([title, *rows]))
+      rows = []
+      rows.append(row)
+    if rows:
+      chunks.append("\n".join([title, *rows]))
+    return chunks 
 
+def chunk_text(text, tables= (), chunk_size=800, overlap=150, text_chunk_size = 600):
+    splitter = RecursiveCharacterTextSplitter(
+      chunk_size = chunk_size, 
+      chunk_overlap = overlap, 
+      separators = ["\n\n", ". ", " ", ""],
+      keep_separator = "end",
+    )
+    chunks = splitter.split_text(text)
+    for page_no, records in tables:
+      chunks.extend(split_table(page_no, records, table_chunk_size))
+    return chunks
+  
 def build_faiss_index(embed_model, chunks):
     embeddings = embed_model.encode(chunks, show_progress_bar=False, convert_to_numpy=True)
     index = faiss.IndexFlatL2(embeddings.shape[1])
@@ -194,6 +240,7 @@ def new_chat():
     st.session_state.history = []
     st.session_state.pdf_name = None
     st.session_state.questions = 0
+    st.session_state.uploader_key += 1
 
 def main():
     api_key = get_api_key()
@@ -228,19 +275,19 @@ def main():
             else:
                 with st.spinner("Reading and indexing PDF..."):
                     try:
-                        raw_text = extract_text_from_pdf(uploaded_file.getvalue())
+                        text, tables = extract_text_from_pdf(uploaded_file.get_valuee())
                     except Exception:
-                        raw_text = ""
                         st.error("Could not open this PDF. Is it corrupted or password-protected?")
-                    if raw_text and not raw_text.strip():
-                        st.error("No text found (the PDF may be scanned/image-based).")
-                    elif raw_text:
-                        chunks = chunk_text(raw_text)
+                    else:
+                      chunks = chunk_text(text, tables)
+                      if not chunks:
+                        st.error("No text found (the PDF may be scanned/image_based).")
+                      else:
                         st.session_state.index = build_faiss_index(embed_model, chunks)
-                        st.session_state.chunks = chunks
+                        st.session_state.chunks = chunks 
                         st.session_state.pdf_name = uploaded_file.name
                         st.session_state.history = []
-
+                        
         if st.session_state.pdf_name:
             st.markdown(
                 f'<div class="doc-card">📄 {st.session_state.pdf_name}'
